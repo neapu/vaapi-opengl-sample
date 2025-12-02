@@ -1,7 +1,11 @@
 #include "Renderer.h"
 #include <QDebug>
+#include <unistd.h>
 extern "C" {
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
+#include <libdrm/drm_fourcc.h>
 }
 #include "logger/logger.h"
 
@@ -15,10 +19,22 @@ static const float vertices[] = {
 };
 // clang-format on
 
-void Renderer::start(GetFrameFunc getFrameFunc) 
+Renderer::~Renderer()
+{
+    cleanupEGLImages();
+    if (m_textureY) {
+        glDeleteTextures(1, &m_textureY);
+    }
+    if (m_textureUV) {
+        glDeleteTextures(1, &m_textureUV);
+    }
+}
+
+void Renderer::start(GetFrameFunc getFrameFunc, VADisplay vaDisplay) 
 {
     NEAPU_FUNC_TRACE;
     m_getFrameFunc = getFrameFunc;
+    m_vaDisplay = vaDisplay;
     m_running = true;
     update();
 }
@@ -37,6 +53,7 @@ void Renderer::initializeGL()
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 
+    initializeEGL();
     initializeShaders();
 
     glGenVertexArrays(1, &m_vao);
@@ -47,7 +64,7 @@ void Renderer::initializeGL()
 
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
 
-    // 位置熟悉
+    // 位置属性
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void*>(0));
     glEnableVertexAttribArray(0);
 
@@ -57,6 +74,35 @@ void Renderer::initializeGL()
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
+
+    // 创建纹理对象
+    glGenTextures(1, &m_textureY);
+    glGenTextures(1, &m_textureUV);
+}
+
+void Renderer::initializeEGL()
+{
+    // 获取当前 EGL display
+    m_eglDisplay = eglGetCurrentDisplay();
+    if (m_eglDisplay == EGL_NO_DISPLAY) {
+        qWarning() << "Failed to get EGL display";
+        return;
+    }
+
+    // 加载 EGL 扩展函数
+    m_eglCreateImageKHR = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+        eglGetProcAddress("eglCreateImageKHR"));
+    m_eglDestroyImageKHR = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        eglGetProcAddress("eglDestroyImageKHR"));
+    m_glEGLImageTargetTexture2DOES = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+        eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+
+    if (!m_eglCreateImageKHR || !m_eglDestroyImageKHR || !m_glEGLImageTargetTexture2DOES) {
+        qWarning() << "Failed to load EGL extension functions";
+        return;
+    }
+
+    qInfo() << "EGL initialized for zero-copy rendering";
 }
 
 void Renderer::resizeGL(int w, int h) 
@@ -78,10 +124,18 @@ void Renderer::paintGL()
     qDebug() << "Rendering frame with PTS:" << frame->pts;
 
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    updateTexture(frame);
-
-    // 释放已使用的帧，防止内存泄漏
+    
+    bool success = updateTextureFromVAAPI(frame);
+    
+    // 释放已使用的帧
     av_frame_free(&frame);
+    
+    if (!success) {
+        if (m_running) {
+            update();
+        }
+        return;
+    }
 
     m_shaderProgram->bind();
     glActiveTexture(GL_TEXTURE0);
@@ -128,68 +182,147 @@ void Renderer::initializeShaders()
     }
 }
 
-void Renderer::createTexture(int width, int height) 
+void Renderer::cleanupEGLImages()
 {
-    if (m_textureY) {
-        glDeleteTextures(1, &m_textureY);
-        m_textureY = 0;
+    if (m_eglDestroyImageKHR) {
+        if (m_eglImageY != EGL_NO_IMAGE) {
+            m_eglDestroyImageKHR(m_eglDisplay, m_eglImageY);
+            m_eglImageY = EGL_NO_IMAGE;
+        }
+        if (m_eglImageUV != EGL_NO_IMAGE) {
+            m_eglDestroyImageKHR(m_eglDisplay, m_eglImageUV);
+            m_eglImageUV = EGL_NO_IMAGE;
+        }
     }
-    if (m_textureUV) {
-        glDeleteTextures(1, &m_textureUV);
-        m_textureUV = 0;
-    }
-
-    // 创建Y平面纹理
-    glGenTextures(1, &m_textureY);
-    glBindTexture(GL_TEXTURE_2D, m_textureY);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    // 创建UV平面纹理
-    glGenTextures(1, &m_textureUV);
-    glBindTexture(GL_TEXTURE_2D, m_textureUV);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG, width / 2, height / 2, 0, GL_RG, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    // 解绑纹理
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    m_textureWidth = width;
-    m_textureHeight = height;
 }
 
-void Renderer::updateTexture(AVFrame* frame) 
+bool Renderer::updateTextureFromVAAPI(AVFrame* frame)
 {
-    if (!frame) {
-        return;
+    if (!frame || !m_vaDisplay || !m_eglCreateImageKHR || !m_glEGLImageTargetTexture2DOES) {
+        qWarning() << "Invalid state for VAAPI texture update";
+        return false;
     }
 
-    if (!m_textureY || !m_textureUV ||
-        m_textureWidth != frame->width || m_textureHeight != frame->height) {
-        createTexture(frame->width, frame->height);
+    // 获取 VASurfaceID
+    VASurfaceID vaSurface = reinterpret_cast<uintptr_t>(frame->data[3]);
+    
+    // 同步确保解码完成
+    VAStatus vaStatus = vaSyncSurface(m_vaDisplay, vaSurface);
+    if (vaStatus != VA_STATUS_SUCCESS) {
+        qWarning() << "vaSyncSurface failed:" << vaStatus;
+        return false;
     }
 
-    // 更新Y平面纹理
-    glBindTexture(GL_TEXTURE_2D, m_textureY);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, frame->linesize[0]);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, frame->width, frame->height,
-                    GL_RED, GL_UNSIGNED_BYTE, frame->data[0]);
+    // 导出为 DRM PRIME
+    VADRMPRIMESurfaceDescriptor primeDesc;
+    vaStatus = vaExportSurfaceHandle(
+        m_vaDisplay,
+        vaSurface,
+        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+        VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+        &primeDesc
+    );
+    
+    if (vaStatus != VA_STATUS_SUCCESS) {
+        qWarning() << "vaExportSurfaceHandle failed:" << vaStatus;
+        return false;
+    }
 
+    // 清理之前的 EGL images
+    cleanupEGLImages();
 
-    // 更新UV平面纹理
-    // linesize[1] 是字节数，UV平面每像素2字节(RG)，所以像素数需要除以2
-    glBindTexture(GL_TEXTURE_2D, m_textureUV);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, frame->linesize[1] / 2);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, frame->width / 2, frame->height / 2,
-                    GL_RG, GL_UNSIGNED_BYTE, frame->data[1]);
+    m_textureWidth = frame->width;
+    m_textureHeight = frame->height;
 
-    // 恢复默认行对齐
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    qDebug() << "VAAPI surface export: num_layers=" << primeDesc.num_layers 
+             << ", num_objects=" << primeDesc.num_objects
+             << ", frame size=" << frame->width << "x" << frame->height
+             << ", fourcc=" << Qt::hex << primeDesc.fourcc;
+
+    // 为每个层（Y 和 UV）创建 EGLImage 和纹理
+    for (uint32_t i = 0; i < primeDesc.num_layers && i < 2; i++) {
+        const auto& layer = primeDesc.layers[i];
+        const auto& object = primeDesc.objects[layer.object_index[0]];
+
+        // 使用 layer 提供的实际 fourcc 格式
+        EGLint drmFormat = layer.drm_format;
+        
+        qDebug() << "Layer" << i << ": drm_format=" << Qt::hex << drmFormat
+                 << ", pitch=" << Qt::dec << layer.pitch[0] << ", offset=" << layer.offset[0]
+                 << ", num_planes=" << layer.num_planes
+                 << ", object_idx=" << layer.object_index[0]
+                 << ", drm_modifier=" << Qt::hex << object.drm_format_modifier;
+        
+        // 计算实际宽高 - 对于 NV12, Y 平面是全尺寸, UV 平面是半尺寸
+        EGLint width, height;
+        if (i == 0) {
+            // Y plane
+            width = frame->width;
+            height = frame->height;
+        } else {
+            // UV plane - 对于 NV12/P010 等格式
+            width = (frame->width + 1) / 2;
+            height = (frame->height + 1) / 2;
+        }
+
+        // 创建 EGLImage - 需要支持 DRM modifier (tile 格式)
+        // clang-format off
+        EGLint attribs[] = {
+            EGL_LINUX_DRM_FOURCC_EXT, drmFormat,
+            EGL_WIDTH, width,
+            EGL_HEIGHT, height,
+            EGL_DMA_BUF_PLANE0_FD_EXT, object.fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<EGLint>(layer.offset[0]),
+            EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<EGLint>(layer.pitch[0]),
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, static_cast<EGLint>(object.drm_format_modifier & 0xFFFFFFFF),
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, static_cast<EGLint>(object.drm_format_modifier >> 32),
+            EGL_NONE
+        };
+        // clang-format on
+
+        EGLImage eglImage = m_eglCreateImageKHR(
+            m_eglDisplay,
+            EGL_NO_CONTEXT,
+            EGL_LINUX_DMA_BUF_EXT,
+            nullptr,
+            attribs
+        );
+
+        if (eglImage == EGL_NO_IMAGE) {
+            qWarning() << "Failed to create EGLImage for layer" << i 
+                       << ", format:" << Qt::hex << drmFormat
+                       << ", size:" << width << "x" << height
+                       << ", error:" << eglGetError();
+            // 关闭已打开的文件描述符
+            for (uint32_t j = 0; j < primeDesc.num_objects; j++) {
+                ::close(primeDesc.objects[j].fd);
+            }
+            return false;
+        }
+
+        // 绑定到纹理
+        GLuint texture = (i == 0) ? m_textureY : m_textureUV;
+        glBindTexture(GL_TEXTURE_2D, texture);
+        m_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, eglImage);
+        
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        if (i == 0) {
+            m_eglImageY = eglImage;
+        } else {
+            m_eglImageUV = eglImage;
+        }
+    }
+
     glBindTexture(GL_TEXTURE_2D, 0);
+
+    // 关闭文件描述符
+    for (uint32_t i = 0; i < primeDesc.num_objects; i++) {
+        ::close(primeDesc.objects[i].fd);
+    }
+
+    return true;
 }

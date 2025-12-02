@@ -23,6 +23,12 @@ add_subdirectory(logger)
 set(EXE_NAME ${PROJECT_NAME})
 
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Gui OpenGL OpenGLWidgets)
+find_package(PkgConfig REQUIRED)
+
+# VAAPI 和 EGL/DRM 依赖用于零拷贝渲染
+pkg_check_modules(LIBVA REQUIRED libva libva-drm)
+pkg_check_modules(LIBDRM REQUIRED libdrm)
+pkg_check_modules(EGL REQUIRED egl)
 
 qt_standard_project_setup()
 
@@ -43,7 +49,19 @@ qt_add_resources(${EXE_NAME} "resources"
         "shaders/nv12_frag.glsl"
 )
 
-target_link_libraries(${EXE_NAME} PRIVATE Qt6::Core Qt6::Widgets Qt6::Gui Qt6::OpenGL Qt6::OpenGLWidgets logger)
+target_include_directories(${EXE_NAME} PRIVATE 
+    ${LIBVA_INCLUDE_DIRS} 
+    ${LIBDRM_INCLUDE_DIRS} 
+    ${EGL_INCLUDE_DIRS}
+)
+
+target_link_libraries(${EXE_NAME} PRIVATE 
+    Qt6::Core Qt6::Widgets Qt6::Gui Qt6::OpenGL Qt6::OpenGLWidgets 
+    logger
+    ${LIBVA_LIBRARIES}
+    ${LIBDRM_LIBRARIES}
+    ${EGL_LIBRARIES}
+)
 
 if (FFMPEG_DIR)
     message(STATUS "FFMPEG_DIR is set to: ${FFMPEG_DIR}")

@@ -11,6 +11,7 @@ typedef struct AVCodecContext AVCodecContext;
 typedef struct AVCodec AVCodec;
 typedef struct AVBufferRef AVBufferRef;
 typedef struct SwsContext SwsContext;
+typedef void* VADisplay;
 
 class Decoder : public QObject {
     Q_OBJECT
@@ -24,14 +25,15 @@ public:
     void start();
     void stop();
     AVFrame* getFrame();
+    
+    // 零拷贝渲染需要访问 VADisplay
+    VADisplay getVADisplay() const { return m_vaDisplay; }
 
 private:
     void decodeThreadFunc();
     bool initializeFormatContext(const QString &filePath);
     bool initializeCodecContext();
     bool initializeHwaccel();
-    AVFrame* processFrame(AVFrame* frame);
-    AVFrame* convertFrame(AVFrame* frame);
 
 private:
     AVFormatContext* m_formatContext{nullptr};
@@ -40,6 +42,8 @@ private:
     AVBufferRef* m_hwDeviceCtx{nullptr};
     SwsContext* m_swsContext{nullptr};
     int m_videoStreamIndex{-1};
+    
+    VADisplay m_vaDisplay{nullptr};
 
     bool m_running{false};
     std::thread m_decodeThread;

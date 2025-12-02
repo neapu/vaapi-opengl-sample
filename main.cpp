@@ -42,14 +42,14 @@ int main(int argc, char* argv[])
     renderer.show();
 
     Decoder decoder;
-    if (!decoder.open("/home/neapu/Videos/test-hevc-8it.mp4")) {
+    if (!decoder.open("/home/neapu/Videos/test-hevc-10bit.mp4")) {
         qWarning() << "Failed to open video file.";
         return -1;
     }
     decoder.start();
     renderer.start([&decoder]() -> AVFrame* {
         return decoder.getFrame();
-    });
+    }, decoder.getVADisplay());
 
     return app.exec();
 }

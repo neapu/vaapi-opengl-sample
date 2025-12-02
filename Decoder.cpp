@@ -3,7 +3,8 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
 }
 #include "logger/logger.h"
 
@@ -75,11 +76,8 @@ void Decoder::close()
         av_buffer_unref(&m_hwDeviceCtx);
         m_hwDeviceCtx = nullptr;
     }
-
-    if (m_swsContext) {
-        sws_freeContext(m_swsContext);
-        m_swsContext = nullptr;
-    }
+    
+    m_vaDisplay = nullptr;
 }
 
 void Decoder::start() 
@@ -168,11 +166,10 @@ void Decoder::decodeThreadFunc()
                 break;
             }
 
-            auto* processedFrame = processFrame(frame);
-            av_frame_free(&frame);
-            
-            if (!processedFrame) {
-                qFatal() << "Failed to process frame.";
+            // 零拷贝：直接使用硬件帧，不做 GPU->CPU 转换
+            if (frame->format != m_hwPixelFormat) {
+                qWarning() << "Received frame with unexpected pixel format:" << frame->format;
+                av_frame_free(&frame);
                 continue;
             }
 
@@ -180,10 +177,10 @@ void Decoder::decodeThreadFunc()
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_condition.wait(lock, [this]() { return m_frameQueue.size() < 10 || !m_running; });
                 if (!m_running) {
-                    av_frame_free(&processedFrame);
+                    av_frame_free(&frame);
                     break;
                 }
-                m_frameQueue.push(processedFrame);
+                m_frameQueue.push(frame);
             }
         }
     }
@@ -277,6 +274,12 @@ bool Decoder::initializeHwaccel()
         return false;
     }
 
+    // 获取 VADisplay 用于零拷贝渲染
+    auto* hwctx = reinterpret_cast<AVHWDeviceContext*>(m_hwDeviceCtx->data);
+    auto* vactx = reinterpret_cast<AVVAAPIDeviceContext*>(hwctx->hwctx);
+    m_vaDisplay = vactx->display;
+    qInfo() << "VADisplay obtained for zero-copy rendering:" << m_vaDisplay;
+
     m_codecContext->hw_device_ctx = av_buffer_ref(m_hwDeviceCtx);
     m_codecContext->opaque = this;
     m_codecContext->get_format = [](AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) -> enum AVPixelFormat {
@@ -291,84 +294,4 @@ bool Decoder::initializeHwaccel()
     };
 
     return true;
-}
-
-AVFrame* Decoder::processFrame(AVFrame* frame)
-{
-    if (frame->format != m_hwPixelFormat) {
-        qWarning() << "Received frame with unexpected pixel format:" << frame->format;
-        return nullptr;
-    }
-
-    AVFrame* swFrame = av_frame_alloc();
-    int ret = av_hwframe_transfer_data(swFrame, frame, 0);
-    if (ret < 0) {
-        qWarning() << "Failed to transfer frame from GPU to CPU:" << getFFmpegErrorString(ret);
-        av_frame_free(&swFrame);
-        return nullptr;
-    }
-    swFrame->pts = frame->pts;
-    swFrame->pkt_dts = frame->pkt_dts;
-    swFrame->color_primaries = frame->color_primaries;
-    swFrame->color_trc = frame->color_trc;
-    swFrame->colorspace = frame->colorspace;
-    swFrame->chroma_location = frame->chroma_location;
-    swFrame->color_range = frame->color_range;
-
-    if (swFrame->format != AV_PIX_FMT_NV12) {
-        auto* convertedFrame = convertFrame(swFrame);
-        av_frame_free(&swFrame);
-        return convertedFrame;
-    }
-
-    return swFrame;
-}
-
-AVFrame* Decoder::convertFrame(AVFrame* frame)
-{
-    if (m_swsContext && (frame->width != m_swsContext->src_w || frame->height != m_swsContext->src_h ||
-                         frame->format != m_swsContext->src_format)) {
-        sws_freeContext(m_swsContext);
-        m_swsContext = nullptr;
-    }
-
-    if (!m_swsContext) {
-        m_swsContext = sws_getContext(frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
-                                     frame->width, frame->height, AV_PIX_FMT_NV12,
-                                     SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!m_swsContext) {
-            qWarning() << "Failed to create SwsContext for frame conversion.";
-            return nullptr;
-        }
-    }
-
-    AVFrame* convertedFrame = av_frame_alloc();
-    if (!convertedFrame) {
-        qWarning() << "Failed to allocate converted frame.";
-        return nullptr;
-    }
-
-    convertedFrame->format = AV_PIX_FMT_NV12;
-    convertedFrame->width = frame->width;
-    convertedFrame->height = frame->height;
-
-    int ret = av_frame_get_buffer(convertedFrame, 32);
-    if (ret < 0) {
-        qWarning() << "Failed to allocate buffer for converted frame:" << getFFmpegErrorString(ret);
-        av_frame_free(&convertedFrame);
-        return nullptr;
-    }
-
-    sws_scale(m_swsContext, frame->data, frame->linesize, 0, frame->height,
-              convertedFrame->data, convertedFrame->linesize);
-
-    convertedFrame->pts = frame->pts;
-    convertedFrame->pkt_dts = frame->pkt_dts;
-    convertedFrame->color_primaries = frame->color_primaries;
-    convertedFrame->color_trc = frame->color_trc;
-    convertedFrame->colorspace = frame->colorspace;
-    convertedFrame->chroma_location = frame->chroma_location;
-    convertedFrame->color_range = frame->color_range;
-
-    return convertedFrame;
 }
