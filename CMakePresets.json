@@ -1,0 +1,20 @@
+{
+    "version": 4,
+    "configurePresets": [{
+        "name": "Linux-Debug",
+        "displayName": "Linux GCC Debug",
+        "generator": "Ninja",
+        "binaryDir": "${sourceDir}/build/${presetName}",
+        "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_PREFIX_PATH": "$env{Qt6_DIR}/lib/cmake",
+        "FFMPEG_DIR": "$env{FFMPEG_DIR}"
+        }
+    }],
+    "buildPresets": [{
+        "name": "Linux-Debug",
+        "configurePreset": "Linux-Debug"
+    }]
+}
